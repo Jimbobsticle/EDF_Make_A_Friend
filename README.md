@@ -1,2 +1,876 @@
-# EDF_Make_A_Friend
-Make a friend via the r/EDFEnergy Community
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>r/EDFEnergy - Make a Friend</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@latest/tabler-icons.min.css">
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import {
+    getFirestore, collection, doc, addDoc, updateDoc, deleteDoc,
+    query, orderBy, onSnapshot, increment, getDoc, setDoc
+  } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+  // ============================================================
+  // PASTE YOUR FIREBASE CONFIG HERE (from Firebase console)
+  // ============================================================
+  const firebaseConfig = {
+    apiKey:            "AIzaSyBmx41iHBoeQh2rruJeF6OiIxghgO93pyEY",
+    authDomain:        "edf-make-a-friend.firebaseapp.com",
+    projectId:         "edf-make-a-friend",
+    storageBucket:     "edf-make-a-friend.firebasestorage.app",
+    messagingSenderId: "438287123350",
+    appId:             "1:438287123350:web:4772f3ef2f73dc953cd3b7"
+  };
+  // ============================================================
+
+  const ADMIN_PASS      = "5jkhfHH2-edBm!@fdj4";
+  const MAX_DAILY       = 3;
+  const EXPIRE_MS       = 365 * 24 * 60 * 60 * 1000;
+  const SPIN_COOLDOWN   = 5; // seconds between spins
+  const REDDIT_PREFIX   = "https://www.reddit.com/user/";
+  const STICKY_URL      = "https://www.reddit.com/r/EDFEnergy/comments/1trtkto/referrals_make_a_friend_app/";
+  const REDDIT_PATTERN  = /^https:\/\/www\.reddit\.com\/user\/[A-Za-z0-9_-]{3,20}\/?$/;
+
+  const app = initializeApp(firebaseConfig);
+  const db  = getFirestore(app);
+
+  let links           = [];
+  let globalStats     = { generated: 0, clicked: 0 };
+  let pendingRemoveId = null;
+  let pendingReportId = null;
+  let currentSpunUrl  = "";
+  let currentSpunId   = null;
+  let adminTabMode    = "all";
+  let spinCooldownTimer = null;
+
+  // ── Local storage helpers ────────────────────────────────────
+  function getTodayKey()  { return "maf_rl_" + new Date().toISOString().slice(0,10); }
+  function getRateCount() { try { return parseInt(localStorage.getItem(getTodayKey())||"0"); } catch(e){ return 0; } }
+  function incRateCount() { try { localStorage.setItem(getTodayKey(),(getRateCount()+1).toString()); } catch(e){} }
+
+  function saveMySubmission(id, pin) {
+    try { localStorage.setItem("maf_my_submission", JSON.stringify({ id, pin })); } catch(e){}
+  }
+  function getMySubmission() {
+    try { const s = localStorage.getItem("maf_my_submission"); return s ? JSON.parse(s) : null; } catch(e){ return null; }
+  }
+  function clearMySubmission() {
+    try { localStorage.removeItem("maf_my_submission"); } catch(e){}
+  }
+
+  // ── Helpers ──────────────────────────────────────────────────
+  function isExpired(l)     { return Date.now() - l.submitted > EXPIRE_MS; }
+  function expiresInDays(l) { return Math.ceil((l.submitted + EXPIRE_MS - Date.now()) / 86400000); }
+  function extractUsername(url) { return url.replace(REDDIT_PREFIX,"").replace(/\/$/,""); }
+
+  function showMsg(el, text, color) { el.textContent=text; el.style.color=color; el.style.display="block"; }
+
+  let toastTimer;
+  function showToast(msg, icon) {
+    document.getElementById("toastMsg").textContent = msg;
+    document.getElementById("toastIcon").className  = `ti ti-${icon||"check"}`;
+    const t = document.getElementById("toast");
+    t.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(()=>t.classList.remove("show"), 2800);
+  }
+
+  function closeModal(id) { document.getElementById(id).classList.remove("show"); }
+
+  // ── Stats ────────────────────────────────────────────────────
+  const statsRef = doc(db,"stats","global");
+
+  async function loadStats() {
+    try {
+      const snap = await getDoc(statsRef);
+      if (snap.exists()) globalStats = snap.data();
+      else await setDoc(statsRef,{ generated:0, clicked:0 });
+    } catch(e) { console.error("loadStats:",e); }
+    renderStats();
+  }
+
+  async function bumpStat(field) {
+    globalStats[field] = (globalStats[field]||0) + 1;
+    renderStats();
+    try { await updateDoc(statsRef,{ [field]: increment(1) }); } catch(e){}
+  }
+
+  // ── Real-time listener ───────────────────────────────────────
+  function listenLinks() {
+    const q = query(collection(db,"links"), orderBy("submitted","desc"));
+    onSnapshot(q, snap => {
+      links = snap.docs.map(d=>({ id:d.id, ...d.data() }));
+      renderStats();
+      renderMySubmission();
+      updateMemberBadge();
+    }, err => console.error("listenLinks:",err));
+  }
+
+  function renderStats() {
+    const active = links.filter(l=>!isExpired(l));
+    document.getElementById("stat-submitted").textContent = active.length;
+    document.getElementById("stat-generated").textContent = globalStats.generated||0;
+    document.getElementById("stat-clicked").textContent   = globalStats.clicked||0;
+  }
+
+  function updateMemberBadge() {
+    const mine  = getMySubmission();
+    const badge = document.getElementById("memberBadge");
+    if (mine && links.find(l=>l.id===mine.id && !isExpired(l))) {
+      badge.style.display = "flex";
+    } else {
+      badge.style.display = "none";
+    }
+  }
+
+  function expiryBadge(l) {
+    if (isExpired(l)) return `<span class="expiry-badge exp-old">Expired</span>`;
+    const d = expiresInDays(l);
+    return d<=30
+      ? `<span class="expiry-badge exp-soon">Expires in ${d}d</span>`
+      : `<span class="expiry-badge exp-ok">Expires in ${d}d</span>`;
+  }
+
+  // ── My submission ────────────────────────────────────────────
+  function renderMySubmission() {
+    const el   = document.getElementById("mySubmissionContent");
+    const mine = getMySubmission();
+
+    if (!mine) {
+      el.innerHTML = `
+        <div class="no-submission">
+          <i class="ti ti-user-plus"></i>
+          <p>You haven't joined the community yet.</p>
+          <p style="font-size:12px;margin-top:4px;">Submit your Reddit profile above to get started!</p>
+        </div>`;
+      return;
+    }
+
+    const link = links.find(l=>l.id===mine.id);
+    if (!link) {
+      clearMySubmission();
+      el.innerHTML = `
+        <div class="no-submission">
+          <i class="ti ti-user-plus"></i>
+          <p>You haven't joined the community yet.</p>
+        </div>`;
+      return;
+    }
+
+    const username = extractUsername(link.url);
+    el.innerHTML = `
+      <div class="my-sub-card">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <i class="ti ti-brand-reddit" style="font-size:26px;color:#FF4500;flex-shrink:0;"></i>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:16px;font-weight:700;color:var(--edf-orange);">u/${username}</div>
+            <div style="font-size:11px;font-family:monospace;color:var(--clr-text-muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${link.url}</div>
+          </div>
+          ${expiryBadge(link)}
+        </div>
+        <div style="display:flex;gap:12px;margin-top:12px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--clr-text-muted);">
+          <span><i class="ti ti-refresh" style="font-size:12px;"></i> Suggested ${link.generated||0} times</span>
+          <span><i class="ti ti-heart-handshake" style="font-size:12px;"></i> ${link.clicks||0} friends made</span>
+          <span style="flex:1;"></span>
+          <button class="btn btn-danger btn-sm" onclick="window._promptRemove('${link.id}')">
+            <i class="ti ti-trash"></i> Remove my submission
+          </button>
+        </div>
+        ${link.flagged ? `<div class="flagged-note"><i class="ti ti-flag"></i> Your submission has been flagged for review by an admin.</div>` : ""}
+      </div>`;
+  }
+
+  // ── Submit ───────────────────────────────────────────────────
+  async function submitLink() {
+    const raw = document.getElementById("submitUrl").value.trim();
+    const msg = document.getElementById("submitMsg");
+    msg.style.display = "none";
+
+    if (!raw) { showMsg(msg,"Please enter your Reddit profile URL or username.","#e74c3c"); return; }
+
+    let fullUrl = raw;
+    if (!raw.startsWith("http")) {
+      const clean = raw.replace(/^u\//i,"").replace(/^\/?/,"").replace(/\/$/,"");
+      fullUrl = REDDIT_PREFIX + clean;
+    }
+    fullUrl = fullUrl.replace(/\/$/,"");
+
+    if (!REDDIT_PATTERN.test(fullUrl) && !REDDIT_PATTERN.test(fullUrl+"/")) {
+      showMsg(msg,"Please enter a valid Reddit profile URL. Format: https://www.reddit.com/user/YourUsername","#e74c3c");
+      return;
+    }
+    if (getRateCount() >= MAX_DAILY) {
+      showMsg(msg,`Daily limit reached (${MAX_DAILY} submissions per day). Please try again tomorrow.`,"#e74c3c");
+      return;
+    }
+    if (links.find(l=>l.url.toLowerCase()===fullUrl.toLowerCase())) {
+      showMsg(msg,"This Reddit profile has already been submitted — only one entry per username is allowed.","#e74c3c");
+      return;
+    }
+    if (getMySubmission()) {
+      showMsg(msg,"You already have an active submission. Remove it first if you'd like to change it.","#e74c3c");
+      return;
+    }
+
+    const pin = Math.floor(1000+Math.random()*9000).toString();
+    try {
+      const docRef = await addDoc(collection(db,"links"),{
+        url: fullUrl, pin, clicks:0, generated:0,
+        submitted: Date.now(), flagged:false, flagReason:""
+      });
+      saveMySubmission(docRef.id, pin);
+      incRateCount();
+      document.getElementById("submitUrl").value = "";
+      showMsg(msg,`🎉 Welcome to the community! Your removal PIN is: ${pin} — write this down, it cannot be recovered.`,"#00A651");
+      showToast("Profile submitted — welcome to the community!","check");
+      updateRateBar();
+      updateMemberBadge();
+    } catch(e) { showMsg(msg,"Error saving — please try again.","#e74c3c"); console.error(e); }
+  }
+
+  // ── Spin cooldown ────────────────────────────────────────────
+  function startSpinCooldown() {
+    const btn = document.getElementById("spinBtn");
+    const cd  = document.getElementById("spinCooldown");
+    let remaining = SPIN_COOLDOWN;
+
+    btn.disabled = true;
+    cd.style.display = "flex";
+    cd.querySelector(".cd-num").textContent = remaining;
+
+    // animate the ring
+    const ring = cd.querySelector(".cd-ring");
+    ring.style.animation = "none";
+    void ring.offsetWidth;
+    ring.style.animation = `cdCountdown ${SPIN_COOLDOWN}s linear forwards`;
+
+    spinCooldownTimer = setInterval(()=>{
+      remaining--;
+      cd.querySelector(".cd-num").textContent = remaining;
+      if (remaining <= 0) {
+        clearInterval(spinCooldownTimer);
+        btn.disabled = false;
+        cd.style.display = "none";
+      }
+    }, 1000);
+  }
+
+  // ── Spin ─────────────────────────────────────────────────────
+  async function spinLink() {
+    const active = links.filter(l=>!isExpired(l)&&!l.flagged);
+    if (!active.length) { showToast("No community members yet — be the first!","alert-circle"); return; }
+
+    const btn   = document.getElementById("spinBtn");
+    const sm    = document.getElementById("slotMachine");
+    const reel  = document.getElementById("slotReel");
+    const chosen = active[Math.floor(Math.random()*active.length)];
+
+    btn.disabled = true;
+
+    const dummy = Array.from({length:20},(_,i)=>`u/${extractUsername(active[i%active.length].url)}`);
+    reel.innerHTML = dummy.map(u=>`<div class="slot-item">${u}</div>`).join("") +
+      `<div class="slot-item" style="color:var(--edf-orange);font-weight:700;">u/${extractUsername(chosen.url)}</div>`;
+
+    sm.classList.remove("settling");
+    sm.classList.add("spinning");
+    setTimeout(()=>{
+      sm.classList.remove("spinning");
+      sm.classList.add("settling");
+      setTimeout(()=>{
+        reel.innerHTML = `<div class="slot-item" style="color:var(--edf-orange);font-weight:700;">u/${extractUsername(chosen.url)}</div>`;
+        sm.classList.remove("settling");
+        // Start cooldown after animation finishes
+        startSpinCooldown();
+      },450);
+    },620);
+
+    currentSpunUrl = chosen.url;
+    currentSpunId  = chosen.id;
+
+    document.getElementById("spinUsername").textContent = `u/${extractUsername(chosen.url)}`;
+    document.getElementById("spinUrl").textContent      = chosen.url;
+    document.getElementById("spinResult").classList.add("show");
+
+    try { await updateDoc(doc(db,"links",chosen.id),{ generated: increment(1) }); } catch(e){}
+    bumpStat("generated");
+  }
+
+  async function recordClick() {
+    if (!currentSpunId) return;
+    try { await updateDoc(doc(db,"links",currentSpunId),{ clicks: increment(1) }); } catch(e){}
+    bumpStat("clicked");
+  }
+
+  function openSpun() {
+    if (!currentSpunUrl) return;
+    recordClick();
+    window.open(currentSpunUrl,"_blank");
+  }
+  async function copySpun() {
+    if (!currentSpunUrl) return;
+    await navigator.clipboard.writeText(currentSpunUrl);
+    showToast("Profile link copied!","copy");
+    recordClick();
+  }
+  function shareSpun() {
+    if (!currentSpunUrl) return;
+    const username = extractUsername(currentSpunUrl);
+    if (navigator.share) {
+      navigator.share({
+        title: `Meet u/${username} on r/EDFEnergy`,
+        text:  `I was introduced to u/${username} through the r/EDFEnergy community!`,
+        url:   currentSpunUrl
+      }).then(()=>{ recordClick(); showToast("Shared!","share"); }).catch(()=>{});
+    } else {
+      navigator.clipboard.writeText(currentSpunUrl).then(()=>showToast("Link copied — paste to share!","copy"));
+      recordClick();
+    }
+  }
+
+  // ── Remove ───────────────────────────────────────────────────
+  function promptRemove(id) {
+    pendingRemoveId = id;
+    document.getElementById("removePinInput").value = "";
+    document.getElementById("removePinMsg").style.display = "none";
+    document.getElementById("removeOverlay").classList.add("show");
+  }
+  async function confirmRemove() {
+    const pin = document.getElementById("removePinInput").value.trim();
+    const msg = document.getElementById("removePinMsg");
+    if (!pin) { showMsg(msg,"Please enter your PIN.","#e74c3c"); return; }
+    if (!pendingRemoveId) return;
+    const linkData = links.find(l=>l.id===pendingRemoveId);
+    if (!linkData) { showMsg(msg,"Submission not found.","#e74c3c"); return; }
+    if (linkData.pin !== pin) { showMsg(msg,"Incorrect PIN. Only the original submitter can remove this.","#e74c3c"); return; }
+    try {
+      await deleteDoc(doc(db,"links",pendingRemoveId));
+      clearMySubmission();
+      closeModal("removeOverlay");
+      updateMemberBadge();
+      showToast("Submission removed","check");
+    } catch(e) { showMsg(msg,"Error removing — please try again.","#e74c3c"); }
+  }
+
+  // ── Report ───────────────────────────────────────────────────
+  function promptReport() {
+    if (!currentSpunUrl) return;
+    pendingReportId = currentSpunId;
+    document.getElementById("reportReason").value = "";
+    document.getElementById("reportMsg").style.display = "none";
+    document.getElementById("reportOverlay").classList.add("show");
+  }
+  async function submitReport() {
+    const reason = document.getElementById("reportReason").value.trim();
+    const msg    = document.getElementById("reportMsg");
+    if (!reason) { showMsg(msg,"Please describe the issue.","#e74c3c"); return; }
+    if (!pendingReportId) return;
+    try {
+      await updateDoc(doc(db,"links",pendingReportId),{ flagged:true, flagReason:reason });
+      closeModal("reportOverlay");
+      showToast("Report submitted — an admin will review it","flag");
+    } catch(e) { showMsg(msg,"Error — please try again.","#e74c3c"); }
+  }
+
+  // ── Admin ────────────────────────────────────────────────────
+  function openAdminLogin() {
+    document.getElementById("adminPassInput").value = "";
+    document.getElementById("adminLoginMsg").style.display = "none";
+    document.getElementById("adminLoginOverlay").classList.add("show");
+  }
+  function checkAdminPass() {
+    if (document.getElementById("adminPassInput").value === ADMIN_PASS) {
+      closeModal("adminLoginOverlay"); openAdminPanel();
+    } else {
+      showMsg(document.getElementById("adminLoginMsg"),"Incorrect password.","#e74c3c");
+    }
+  }
+  function adminTab(mode) {
+    adminTabMode = mode;
+    ["all","flagged","expired"].forEach(t=>{
+      document.getElementById("tab"+t.charAt(0).toUpperCase()+t.slice(1)).classList.toggle("active",t===mode);
+    });
+    renderAdminList();
+  }
+  function openAdminPanel() {
+    document.getElementById("adm-submitted").textContent = links.filter(l=>!isExpired(l)).length;
+    document.getElementById("adm-generated").textContent = globalStats.generated||0;
+    document.getElementById("adm-clicked").textContent   = globalStats.clicked||0;
+    document.getElementById("flagCount").textContent     = links.filter(l=>l.flagged).length||"";
+    adminTabMode = "all";
+    ["all","flagged","expired"].forEach(t=>{
+      document.getElementById("tab"+t.charAt(0).toUpperCase()+t.slice(1)).classList.toggle("active",t==="all");
+    });
+    renderAdminList();
+    document.getElementById("adminPanelOverlay").classList.add("show");
+  }
+  function renderAdminList() {
+    const el = document.getElementById("adminLinkList");
+    let subset = links;
+    if (adminTabMode==="flagged") subset=links.filter(l=>l.flagged);
+    else if (adminTabMode==="expired") subset=links.filter(l=>isExpired(l));
+    if (!subset.length) {
+      el.innerHTML = '<div class="empty-state" style="padding:1rem 0;"><i class="ti ti-users-group"></i>Nothing here.</div>';
+      return;
+    }
+    el.innerHTML = subset.map(l=>`
+      <div class="adm-link-row">
+        <div class="adm-link-url">
+          <i class="ti ti-brand-reddit" style="color:#FF4500;font-size:14px;"></i>
+          u/${extractUsername(l.url)}
+          <span style="font-size:10px;color:var(--clr-text-muted);font-family:monospace;margin-left:4px;font-weight:400;">${l.url}</span>
+        </div>
+        ${l.flagReason?`<div class="adm-flag-reason"><i class="ti ti-flag" style="font-size:11px;"></i> "${l.flagReason}"</div>`:""}
+        <div class="adm-link-meta">
+          ${expiryBadge(l)}
+          ${l.flagged?`<span class="adm-flag"><i class="ti ti-flag" style="font-size:10px;"></i> Flagged</span>`:""}
+          <span style="font-size:11px;color:var(--clr-text-muted);"><i class="ti ti-refresh" style="font-size:11px;"></i> ${l.generated||0} suggested</span>
+          <span style="font-size:11px;color:var(--clr-text-muted);"><i class="ti ti-heart-handshake" style="font-size:11px;"></i> ${l.clicks||0} friends made</span>
+        </div>
+        <div class="adm-actions">
+          <button class="btn btn-danger btn-sm" onclick="window._adminRemove('${l.id}')"><i class="ti ti-trash"></i> Remove</button>
+          ${l.flagged?`<button class="btn btn-success btn-sm" onclick="window._adminClearFlag('${l.id}')"><i class="ti ti-check"></i> Clear flag</button>`:""}
+        </div>
+      </div>`).join("");
+  }
+  async function adminRemove(id) {
+    try { await deleteDoc(doc(db,"links",id)); openAdminPanel(); showToast("Submission removed","check"); }
+    catch(e) { showToast("Error removing","alert-circle"); }
+  }
+  async function adminClearFlag(id) {
+    try { await updateDoc(doc(db,"links",id),{flagged:false,flagReason:""}); openAdminPanel(); }
+    catch(e) { showToast("Error clearing flag","alert-circle"); }
+  }
+
+  // ── Rate bar ─────────────────────────────────────────────────
+  function updateRateBar() {
+    const count = getRateCount();
+    const pct   = Math.min(100,Math.round((count/MAX_DAILY)*100));
+    document.getElementById("rateLimitBar").style.display = "block";
+    document.getElementById("rateLimitText").textContent  = `${count}/${MAX_DAILY} today`;
+    const bar = document.getElementById("rateBarFill");
+    bar.style.width      = pct+"%";
+    bar.style.background = count>=MAX_DAILY?"#e74c3c":"var(--edf-orange)";
+  }
+
+  // ── Expose ───────────────────────────────────────────────────
+  window._submitLink     = submitLink;
+  window._spinLink       = spinLink;
+  window._openSpun       = openSpun;
+  window._copySpun       = copySpun;
+  window._shareSpun      = shareSpun;
+  window._promptRemove   = promptRemove;
+  window._confirmRemove  = confirmRemove;
+  window._promptReport   = promptReport;
+  window._submitReport   = submitReport;
+  window._openAdminLogin = openAdminLogin;
+  window._checkAdminPass = checkAdminPass;
+  window._adminTab       = adminTab;
+  window._adminRemove    = adminRemove;
+  window._adminClearFlag = adminClearFlag;
+  window._closeModal     = closeModal;
+
+  document.addEventListener("DOMContentLoaded",()=>{
+    document.getElementById("adminPassInput").addEventListener("keydown",  e=>{if(e.key==="Enter")checkAdminPass();});
+    document.getElementById("submitUrl").addEventListener("keydown",       e=>{if(e.key==="Enter")submitLink();});
+    document.getElementById("removePinInput").addEventListener("keydown",  e=>{if(e.key==="Enter")confirmRemove();});
+    updateRateBar();
+  });
+
+  await loadStats();
+  listenLinks();
+</script>
+
+<style>
+  :root {
+    --edf-orange:      #FF6600;
+    --edf-orange-pale: #FFF0E6;
+    --edf-blue:        #003366;
+    --edf-blue-mid:    #005299;
+    --edf-green:       #00A651;
+    --edf-green-pale:  #E6F7EE;
+    --clr-bg:          #f4f5f7;
+    --clr-card:        #ffffff;
+    --clr-border:      #e0e4ea;
+    --clr-text:        #1a1a2e;
+    --clr-text-muted:  #6b7280;
+    --clr-input-bg:    #ffffff;
+    --clr-slot-bg:     #f0f2f5;
+    --clr-result-bg:   #f0f2f5;
+    --clr-result-border:#d1d5db;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+  }
+  *, *::before, *::after { box-sizing:border-box; margin:0; padding:0; }
+  body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--clr-bg); color:var(--clr-text); min-height:100vh; padding:1.5rem 1rem 3rem; }
+  .app { max-width:660px; margin:0 auto; }
+
+  /* ── Header ── */
+  .header { background:var(--edf-blue); color:white; padding:1.25rem 1.5rem; border-radius:var(--radius-lg); margin-bottom:1.25rem; display:flex; align-items:flex-start; justify-content:space-between; gap:12px; }
+  .header-left { display:flex; align-items:flex-start; gap:12px; flex:1; min-width:0; }
+  .reddit-icon { font-size:38px; color:#FF4500; flex-shrink:0; margin-top:1px; }
+  .h-title { font-size:18px; font-weight:700; color:white; line-height:1.35; }
+  .h-title a { color:var(--edf-orange); text-decoration:none; }
+  .h-title a:hover { text-decoration:underline; }
+  .h-sub { font-size:13px; color:rgba(255,255,255,0.72); margin-top:5px; }
+  .header-right { display:flex; flex-direction:column; align-items:flex-end; gap:8px; flex-shrink:0; }
+  .admin-btn { background:rgba(255,255,255,0.12); border:1px solid rgba(255,255,255,0.3); color:white; padding:6px 12px; border-radius:var(--radius-md); cursor:pointer; font-size:13px; display:flex; align-items:center; gap:6px; white-space:nowrap; }
+  .admin-btn:hover { background:rgba(255,255,255,0.22); }
+  .member-badge { background:var(--edf-green); color:white; font-size:11px; font-weight:600; padding:4px 10px; border-radius:20px; display:none; align-items:center; gap:5px; white-space:nowrap; }
+
+  /* ── How it works ── */
+  .how-card { background:var(--clr-card); border:1px solid var(--clr-border); border-radius:var(--radius-lg); padding:1.1rem 1.25rem 1.25rem; margin-bottom:1rem; }
+  .how-title { font-size:12px; font-weight:700; color:var(--clr-text-muted); text-transform:uppercase; letter-spacing:0.6px; margin-bottom:1rem; display:flex; align-items:center; gap:6px; }
+  .how-steps { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
+  .how-step { display:flex; flex-direction:column; align-items:center; text-align:center; }
+  .how-step-num { width:30px; height:30px; border-radius:50%; background:var(--edf-orange); color:white; font-size:14px; font-weight:700; display:flex; align-items:center; justify-content:center; margin-bottom:8px; flex-shrink:0; }
+  .how-step-text { font-size:12px; color:var(--clr-text-muted); line-height:1.5; }
+  .how-step-text strong { color:var(--clr-text); display:block; margin-bottom:2px; }
+  .sticky-btn-wrap { margin-top:1.1rem; padding-top:1rem; border-top:1px solid var(--clr-border); display:flex; justify-content:center; }
+  .sticky-btn { display:inline-flex; align-items:center; gap:8px; background:var(--edf-blue); color:white; text-decoration:none; font-size:13px; font-weight:600; padding:9px 20px; border-radius:var(--radius-md); transition:opacity .15s; }
+  .sticky-btn:hover { opacity:0.88; }
+
+  /* ── Stats ── */
+  .stats-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:1rem; }
+  .stat-card { background:var(--clr-card); border:1px solid var(--clr-border); border-radius:var(--radius-md); padding:14px 10px; text-align:center; }
+  .stat-num { font-size:26px; font-weight:700; color:var(--edf-orange); }
+  .stat-label { font-size:11px; color:var(--clr-text-muted); margin-top:3px; line-height:1.3; }
+
+  /* ── Cards ── */
+  .card { background:var(--clr-card); border:1px solid var(--clr-border); border-radius:var(--radius-lg); padding:1.25rem; margin-bottom:1rem; }
+  .card-title { font-size:14px; font-weight:700; color:var(--clr-text); margin-bottom:1rem; display:flex; align-items:center; gap:8px; }
+  .card-title i { font-size:18px; color:var(--edf-orange); }
+
+  /* ── Inputs ── */
+  .input-row { display:flex; gap:8px; }
+  .input-row input { flex:1; }
+  input[type=text], input[type=password], textarea {
+    width:100%; padding:9px 12px; border:1px solid var(--clr-border);
+    border-radius:var(--radius-md); font-size:14px;
+    background:var(--clr-input-bg); color:var(--clr-text); font-family:inherit;
+  }
+  input:focus, textarea:focus { outline:none; border-color:var(--edf-orange); box-shadow:0 0 0 3px rgba(255,102,0,0.12); }
+
+  /* ── Buttons ── */
+  .btn { padding:9px 16px; border-radius:var(--radius-md); border:none; cursor:pointer; font-size:14px; font-weight:600; display:inline-flex; align-items:center; gap:6px; transition:opacity .15s,transform .1s; text-decoration:none; }
+  .btn:hover { opacity:0.87; }
+  .btn:active { transform:scale(0.98); }
+  .btn:disabled { opacity:0.45; cursor:not-allowed; transform:none; }
+  .btn-primary { background:var(--edf-orange); color:white; }
+  .btn-blue    { background:var(--edf-blue); color:white; }
+  .btn-success { background:var(--edf-green); color:white; }
+  .btn-ghost   { background:#f3f4f6; color:var(--clr-text); border:1px solid var(--clr-border); }
+  .btn-danger  { background:#e74c3c; color:white; }
+  .btn-warn    { background:#e67e22; color:white; }
+  .btn-sm      { padding:6px 11px; font-size:12px; }
+
+  /* ── Slot machine ── */
+  .slot-machine { background:var(--clr-slot-bg); border:1px solid var(--clr-border); border-radius:var(--radius-md); height:44px; overflow:hidden; margin:0 auto 14px; }
+  .slot-reel    { display:flex; flex-direction:column; align-items:center; }
+  .slot-item    { font-size:15px; font-family:monospace; color:var(--clr-text-muted); height:44px; display:flex; align-items:center; padding:0 16px; white-space:nowrap; }
+  @keyframes reelSpin   { 0%{transform:translateY(0)} 100%{transform:translateY(-880px)} }
+  @keyframes reelSettle { 0%{transform:translateY(-880px)} 60%{transform:translateY(5px)} 80%{transform:translateY(-2px)} 100%{transform:translateY(0)} }
+  .spinning .slot-reel { animation:reelSpin 0.6s linear; }
+  .settling .slot-reel { animation:reelSettle 0.42s ease-out forwards; }
+  .spin-section { text-align:center; }
+
+  /* ── Spin cooldown ── */
+  .spin-cooldown-wrap {
+    display:none; align-items:center; justify-content:center; gap:10px;
+    margin-top:10px; font-size:13px; color:var(--clr-text-muted);
+  }
+  .cd-ring-wrap { position:relative; width:32px; height:32px; flex-shrink:0; }
+  .cd-ring {
+    width:32px; height:32px; border-radius:50%;
+    background: conic-gradient(var(--edf-orange) 0%, #e0e4ea 0%);
+    display:flex; align-items:center; justify-content:center;
+  }
+  @keyframes cdCountdown {
+    from { background: conic-gradient(var(--edf-orange) 100%, #e0e4ea 0%); }
+    to   { background: conic-gradient(var(--edf-orange) 0%,   #e0e4ea 0%); }
+  }
+  .cd-inner {
+    width:22px; height:22px; border-radius:50%;
+    background:var(--clr-card); display:flex; align-items:center; justify-content:center;
+    font-size:12px; font-weight:700; color:var(--clr-text);
+  }
+
+  /* ── Spin result ── */
+  .spin-result { background:var(--clr-result-bg); border:1px solid var(--clr-result-border); border-radius:var(--radius-lg); padding:1.25rem; margin-top:1rem; display:none; }
+  .spin-result.show { display:block; }
+  .spin-intro { font-size:14px; font-weight:600; color:var(--clr-text); margin-bottom:10px; }
+  .spin-username-row { display:flex; align-items:center; gap:8px; margin-bottom:4px; }
+  .spin-username { font-size:24px; font-weight:700; color:var(--edf-orange); }
+  .spin-url  { font-size:11px; font-family:monospace; color:var(--clr-text-muted); word-break:break-all; }
+  .spin-hint { font-size:12px; color:var(--clr-text-muted); margin-top:6px; line-height:1.5; }
+  .spin-actions { display:flex; gap:8px; justify-content:center; margin-top:14px; flex-wrap:wrap; }
+
+  /* ── My submission ── */
+  .my-sub-card { background:var(--edf-orange-pale); border:1px solid rgba(255,102,0,0.2); border-radius:var(--radius-md); padding:14px 16px; }
+  .no-submission { text-align:center; padding:1.5rem 1rem; color:var(--clr-text-muted); font-size:14px; }
+  .no-submission i { font-size:38px; color:var(--clr-border); display:block; margin-bottom:8px; }
+  .flagged-note { margin-top:10px; font-size:12px; color:#e74c3c; background:#feeceb; border-radius:var(--radius-sm); padding:7px 10px; display:flex; align-items:center; gap:6px; }
+
+  /* ── Badges ── */
+  .expiry-badge { font-size:10px; padding:2px 8px; border-radius:20px; white-space:nowrap; font-weight:600; }
+  .exp-ok   { background:var(--edf-green-pale); color:var(--edf-green); }
+  .exp-soon { background:#FFF3E0; color:#e67e22; }
+  .exp-old  { background:#feeceb; color:#e74c3c; }
+
+  /* ── Rate bar ── */
+  .rate-bar-track { height:4px; border-radius:2px; background:var(--clr-border); margin-top:6px; }
+  .rate-bar-fill  { height:4px; border-radius:2px; background:var(--edf-orange); transition:width .3s; }
+
+  /* ── Info note ── */
+  .info-note { font-size:12px; color:var(--clr-text-muted); background:#f9fafb; border:1px solid var(--clr-border); border-radius:var(--radius-md); padding:8px 12px; margin-top:10px; display:flex; gap:6px; align-items:flex-start; line-height:1.5; }
+
+  /* ── Toast ── */
+  .toast { position:fixed; top:14px; right:14px; background:#1a1a2e; color:white; padding:10px 16px; border-radius:var(--radius-md); font-size:13px; z-index:999; opacity:0; pointer-events:none; display:flex; align-items:center; gap:8px; transition:opacity .25s; box-shadow:0 4px 16px rgba(0,0,0,0.2); }
+  .toast.show { opacity:1; pointer-events:auto; }
+
+  /* ── Overlays ── */
+  .overlay { position:fixed; inset:0; background:rgba(0,0,0,0.5); z-index:50; display:none; align-items:center; justify-content:center; padding:1rem; }
+  .overlay.show { display:flex; }
+  .modal { background:var(--clr-card); border-radius:var(--radius-lg); padding:1.5rem; width:100%; max-width:500px; border:1px solid var(--clr-border); max-height:90vh; overflow-y:auto; box-shadow:0 8px 32px rgba(0,0,0,0.18); }
+  .modal h2 { font-size:16px; font-weight:700; margin-bottom:1rem; display:flex; align-items:center; gap:8px; }
+  .modal h2 i { color:var(--edf-orange); }
+  .modal-footer { display:flex; gap:8px; justify-content:flex-end; margin-top:1rem; }
+
+  /* ── Admin ── */
+  .admin-stat-row { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-bottom:1rem; }
+  .admin-stat   { background:#eef2f8; border-radius:var(--radius-md); padding:10px; text-align:center; }
+  .admin-stat .n { font-size:22px; font-weight:700; color:var(--edf-blue); }
+  .admin-stat .l { font-size:11px; color:var(--edf-blue-mid); margin-top:2px; }
+  .tab-row { display:flex; gap:6px; margin-bottom:1rem; flex-wrap:wrap; }
+  .tab { padding:6px 14px; border-radius:var(--radius-md); font-size:13px; cursor:pointer; border:1px solid var(--clr-border); background:#f3f4f6; color:var(--clr-text-muted); font-weight:500; }
+  .tab.active { background:var(--edf-blue); color:white; border-color:var(--edf-blue); }
+  .adm-link-row { border:1px solid var(--clr-border); border-radius:var(--radius-md); padding:10px 12px; margin-bottom:6px; }
+  .adm-link-url { font-size:13px; font-weight:700; color:var(--edf-orange); margin-bottom:4px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+  .adm-link-meta { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:4px; }
+  .adm-flag { font-size:11px; padding:2px 7px; border-radius:10px; background:#feeceb; color:#e74c3c; }
+  .adm-flag-reason { font-size:11px; color:#e74c3c; font-style:italic; margin-top:3px; }
+  .adm-actions { display:flex; gap:6px; margin-top:8px; flex-wrap:wrap; }
+  .empty-state { text-align:center; padding:2rem 1rem; color:var(--clr-text-muted); font-size:14px; }
+  .empty-state i { font-size:38px; color:var(--clr-border); display:block; margin-bottom:8px; }
+  textarea { resize:vertical; min-height:72px; }
+
+  @media(max-width:500px) {
+    .how-steps { grid-template-columns:1fr; gap:10px; }
+    .h-title { font-size:15px; }
+    .stat-num { font-size:22px; }
+    .spin-username { font-size:20px; }
+  }
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- Header -->
+  <div class="header">
+    <div class="header-left">
+      <i class="ti ti-brand-reddit reddit-icon"></i>
+      <div>
+        <div class="h-title">
+          <a href="https://www.reddit.com/r/EDFEnergy/" target="_blank" rel="noopener">r/EDFEnergy</a> — Make a Friend
+        </div>
+        <div class="h-sub">Bringing the r/EDFEnergy Community together</div>
+      </div>
+    </div>
+    <div class="header-right">
+      <button class="admin-btn" onclick="window._openAdminLogin()">
+        <i class="ti ti-lock"></i> Admin
+      </button>
+      <div class="member-badge" id="memberBadge">
+        <i class="ti ti-circle-check"></i> You're a member
+      </div>
+    </div>
+  </div>
+
+  <!-- How it works -->
+  <div class="how-card">
+    <div class="how-title"><i class="ti ti-info-circle" style="color:var(--edf-orange);font-size:14px;"></i> How it works</div>
+    <div class="how-steps">
+      <div class="how-step">
+        <div class="how-step-num">1</div>
+        <div class="how-step-text">
+          <strong>Add your referral code</strong>
+          Add your EDF referral code to your Reddit profile as a social link
+        </div>
+      </div>
+      <div class="how-step">
+        <div class="how-step-num">2</div>
+        <div class="how-step-text">
+          <strong>Submit your profile</strong>
+          Submit your Reddit username link URL in this app to join the community
+        </div>
+      </div>
+      <div class="how-step">
+        <div class="how-step-num">3</div>
+        <div class="how-step-text">
+          <strong>Make a new friend</strong>
+          Click <em>'Be introduced to an r/EDFEnergy friend'</em> below to get introduced!
+        </div>
+      </div>
+    </div>
+    <div class="sticky-btn-wrap">
+      <a class="sticky-btn" href="https://www.reddit.com/r/EDFEnergy/comments/1trtkto/referrals_make_a_friend_app/" target="_blank" rel="noopener">
+        <i class="ti ti-brand-reddit" style="font-size:16px;color:#FF4500;"></i>
+        Read more about this app on r/EDFEnergy
+        <i class="ti ti-arrow-right" style="font-size:14px;"></i>
+      </a>
+    </div>
+  </div>
+
+  <!-- Stats -->
+  <div class="stats-grid">
+    <div class="stat-card"><div class="stat-num" id="stat-submitted">…</div><div class="stat-label">Community Members</div></div>
+    <div class="stat-card"><div class="stat-num" id="stat-generated">…</div><div class="stat-label">Friends Suggested</div></div>
+    <div class="stat-card"><div class="stat-num" id="stat-clicked">…</div><div class="stat-label">Friends Made</div></div>
+  </div>
+
+  <!-- Submit -->
+  <div class="card">
+    <div class="card-title"><i class="ti ti-user-plus"></i> Submit your Reddit Username Link</div>
+    <div class="input-row">
+      <input type="text" id="submitUrl" placeholder="https://www.reddit.com/user/YourUsername">
+      <button class="btn btn-primary" onclick="window._submitLink()">
+        <i class="ti ti-plus"></i> Submit
+      </button>
+    </div>
+    <div id="submitMsg" style="margin-top:8px;font-size:13px;display:none;"></div>
+    <div id="rateLimitBar" style="display:none;margin-top:10px;">
+      <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--clr-text-muted);">
+        <span>Daily submission limit</span><span id="rateLimitText"></span>
+      </div>
+      <div class="rate-bar-track"><div class="rate-bar-fill" id="rateBarFill" style="width:0%;"></div></div>
+    </div>
+    <div class="info-note">
+      <i class="ti ti-info-circle" style="font-size:14px;flex-shrink:0;margin-top:1px;color:var(--edf-orange);"></i>
+      Only Reddit profile links in the format <strong style="margin:0 2px;">https://www.reddit.com/user/YourUsername</strong> are accepted. Only one unique entry per username. Submissions expire automatically after 12 months.
+    </div>
+  </div>
+
+  <!-- Spin -->
+  <div class="card">
+    <div class="card-title"><i class="ti ti-users"></i> Be introduced to an r/EDFEnergy friend</div>
+    <div class="spin-section">
+      <div class="slot-machine" id="slotMachine">
+        <div class="slot-reel" id="slotReel">
+          <div class="slot-item" style="color:var(--clr-text-muted);">Press the button below to meet someone!</div>
+        </div>
+      </div>
+      <button class="btn btn-primary" id="spinBtn" onclick="window._spinLink()" style="padding:12px 36px;font-size:16px;">
+        <i class="ti ti-heart-handshake"></i> Make a Friend
+      </button>
+      <div class="spin-cooldown-wrap" id="spinCooldown">
+        <div class="cd-ring-wrap">
+          <div class="cd-ring">
+            <div class="cd-inner"><span class="cd-num">5</span></div>
+          </div>
+        </div>
+        <span>You can generate a new friend in <strong class="cd-num">5</strong>s</span>
+      </div>
+    </div>
+
+    <div class="spin-result" id="spinResult">
+      <div class="spin-intro">🎉 You've been introduced to a new r/EDFEnergy friend!</div>
+      <div class="spin-username-row">
+        <i class="ti ti-brand-reddit" style="font-size:22px;color:#FF4500;flex-shrink:0;"></i>
+        <span class="spin-username" id="spinUsername"></span>
+      </div>
+      <div class="spin-url" id="spinUrl"></div>
+      <div class="spin-hint">Visit their Reddit profile to find their EDF referral code in their bio.</div>
+      <div class="spin-actions">
+        <button class="btn btn-primary btn-sm" onclick="window._openSpun()"><i class="ti ti-external-link"></i> Visit profile</button>
+        <button class="btn btn-primary btn-sm" onclick="window._copySpun()"><i class="ti ti-copy"></i> Copy link</button>
+        <button class="btn btn-primary btn-sm" onclick="window._shareSpun()"><i class="ti ti-share"></i> Share</button>
+        <button class="btn btn-warn    btn-sm" onclick="window._promptReport()"><i class="ti ti-flag"></i> Report</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- My submission -->
+  <div class="card">
+    <div class="card-title"><i class="ti ti-id-badge"></i> Your Reddit Username Submission</div>
+    <div id="mySubmissionContent">
+      <div class="empty-state" style="padding:1rem 0;"><i class="ti ti-loader"></i>Loading…</div>
+    </div>
+  </div>
+
+</div><!-- /.app -->
+
+<!-- Remove modal -->
+<div class="overlay" id="removeOverlay">
+  <div class="modal">
+    <h2><i class="ti ti-trash"></i> Remove your submission</h2>
+    <p style="font-size:14px;color:var(--clr-text-muted);margin-bottom:1rem;">Enter the 4-digit PIN you received when submitting to confirm removal.</p>
+    <input type="password" id="removePinInput" placeholder="Your 4-digit PIN">
+    <div id="removePinMsg" style="margin-top:6px;font-size:13px;display:none;"></div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost"  onclick="window._closeModal('removeOverlay')">Cancel</button>
+      <button class="btn btn-danger" onclick="window._confirmRemove()"><i class="ti ti-trash"></i> Remove</button>
+    </div>
+  </div>
+</div>
+
+<!-- Report modal -->
+<div class="overlay" id="reportOverlay">
+  <div class="modal">
+    <h2><i class="ti ti-flag"></i> Report this profile</h2>
+    <p style="font-size:14px;color:var(--clr-text-muted);margin-bottom:1rem;">Tell us why you're reporting this profile. An admin will review it.</p>
+    <textarea id="reportReason" placeholder="Describe the issue (e.g. spam account, fake profile, inappropriate content)…"></textarea>
+    <div id="reportMsg" style="margin-top:6px;font-size:13px;display:none;"></div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" onclick="window._closeModal('reportOverlay')">Cancel</button>
+      <button class="btn btn-warn"  onclick="window._submitReport()"><i class="ti ti-flag"></i> Submit report</button>
+    </div>
+  </div>
+</div>
+
+<!-- Admin login -->
+<div class="overlay" id="adminLoginOverlay">
+  <div class="modal">
+    <h2><i class="ti ti-lock"></i> Admin access</h2>
+    <p style="font-size:14px;color:var(--clr-text-muted);margin-bottom:1rem;">Enter the admin password to manage the community.</p>
+    <input type="password" id="adminPassInput" placeholder="Admin password">
+    <div id="adminLoginMsg" style="margin-top:6px;font-size:13px;display:none;"></div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost"   onclick="window._closeModal('adminLoginOverlay')">Cancel</button>
+      <button class="btn btn-primary" onclick="window._checkAdminPass()"><i class="ti ti-arrow-right"></i> Enter</button>
+    </div>
+  </div>
+</div>
+
+<!-- Admin panel -->
+<div class="overlay" id="adminPanelOverlay">
+  <div class="modal" style="max-width:580px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem;">
+      <h2 style="margin:0;"><i class="ti ti-shield-check"></i> Admin panel</h2>
+      <button class="btn btn-ghost btn-sm" onclick="window._closeModal('adminPanelOverlay')"><i class="ti ti-x"></i></button>
+    </div>
+    <div class="admin-stat-row">
+      <div class="admin-stat"><div class="n" id="adm-submitted">0</div><div class="l">Active members</div></div>
+      <div class="admin-stat"><div class="n" id="adm-generated">0</div><div class="l">Friends suggested</div></div>
+      <div class="admin-stat"><div class="n" id="adm-clicked">0</div><div class="l">Friends made</div></div>
+    </div>
+    <div class="tab-row">
+      <div class="tab active" id="tabAll"     onclick="window._adminTab('all')">All members</div>
+      <div class="tab"        id="tabFlagged" onclick="window._adminTab('flagged')">Flagged <span id="flagCount"></span></div>
+      <div class="tab"        id="tabExpired" onclick="window._adminTab('expired')">Expired</div>
+    </div>
+    <div id="adminLinkList"></div>
+    <p style="font-size:11px;color:var(--clr-text-muted);margin-top:1rem;padding-top:1rem;border-top:1px solid var(--clr-border);">Change admin password via the <code>ADMIN_PASS</code> constant in the source.</p>
+  </div>
+</div>
+
+<!-- Toast -->
+<div class="toast" id="toast">
+  <i class="ti ti-check" id="toastIcon"></i>
+  <span id="toastMsg"></span>
+</div>
+
+</body>
+</html>
